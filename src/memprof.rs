@@ -98,12 +98,11 @@ mod tests {
             for rg in ranges {
                 for pts in [100_000, 300] {
                     let q = s.series[k].query(NOW - rg, NOW, pts, schema(k).aggs);
-                    let q: Vec<(i64, Vec<Option<f32>>)> = q
-                        .into_iter()
-                        .map(|(t, v)| {
+                    let q: Vec<(i64, Vec<Option<f32>>)> = (0..q.len())
+                        .map(|i| {
                             (
-                                t,
-                                v.into_iter().map(|x| (!x.is_nan()).then_some(x)).collect(),
+                                q.t[i],
+                                q.row(i).iter().map(|x| (!x.is_nan()).then_some(*x)).collect(),
                             )
                         })
                         .collect();

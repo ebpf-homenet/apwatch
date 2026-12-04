@@ -13,11 +13,11 @@ pub struct Settings {
     pub ap_host: String,
     pub password: String,
     pub unlock: String,
-    /// 系统、信道、终端、射频计数
+    /// 系统、终端、射频计数
     pub fast_secs: u64,
     /// 内核日志末 40 行
     pub dmesg_secs: u64,
-    /// VAP 统计、温度、SSID、设备名
+    /// 信道、VAP 统计、温度、SSID、设备名
     pub slow_secs: u64,
     /// 内存数据追加写盘的间隔。默认 6 小时：用户偏好写盘次数少（2026-11-06）；断电或强杀最多丢这段，正常退出照常写。
     pub save_mins: u64,

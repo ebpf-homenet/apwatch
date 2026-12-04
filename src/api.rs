@@ -7,7 +7,7 @@ use crate::auth::{self, Auth, Login};
 use crate::collector::{band_name, dur, Live, Req, Shared};
 use crate::ctl::{Ctl, Op};
 use crate::settings::Settings;
-use crate::store::{now, schema, Event, Store};
+use crate::store::{now, schema, Event, Store, View};
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -83,15 +83,16 @@ pub fn range_secs(r: Option<&str>) -> i64 {
 
 struct Columns<'a> {
     key: &'a str,
-    rows: &'a [(i64, Vec<f32>)],
+    rows: &'a View,
+    /// 只输出这些列（页面用不到的列不序列化、不传）；None 表示全部
+    fields: Option<&'a str>,
 }
 
 impl Serialize for Columns<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut out = serializer.serialize_struct("Columns", 2)?;
-        let times: Vec<_> = self.rows.iter().map(|r| r.0).collect();
-        out.serialize_field("t", &times)?;
+        out.serialize_field("t", &self.rows.t)?;
         out.serialize_field("v", &Values { columns: self })?;
         out.end()
     }
@@ -105,14 +106,19 @@ impl Serialize for Values<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let names = schema(self.columns.key).names;
-        let mut out = serializer.serialize_map(Some(names.len()))?;
-        let mut values = Vec::with_capacity(self.columns.rows.len());
+        let wanted = |name: &str| self.columns.fields.is_none_or(|f| f.split(',').any(|x| x == name));
+        let mut out = serializer.serialize_map(None)?;
+        let rows = self.columns.rows;
+        let mut values = Vec::with_capacity(rows.len());
         for (i, name) in names.iter().enumerate() {
-            values.extend(self.columns.rows.iter().map(|(_, r)| {
-                r.get(i).filter(|x| x.is_finite()).map(|x| {
+            if !wanted(name) {
+                continue;
+            }
+            values.extend((0..rows.len()).map(|r| {
+                (i < rows.w).then(|| rows.v[r * rows.w + i]).filter(|x| x.is_finite()).map(|x| {
                     // 放大和舍入沿用原来的 f32 精度，除回小数时用 f64，避免把 f32 尾数放进 JSON。
-                    let cents = (*x * 100.0).round();
-                    if cents.is_finite() { f64::from(cents) / 100.0 } else { f64::from(*x) }
+                    let cents = (x * 100.0).round();
+                    if cents.is_finite() { f64::from(cents) / 100.0 } else { f64::from(x) }
                 })
             }));
             out.serialize_entry(name, &values)?;
@@ -135,6 +141,8 @@ struct SeriesQ {
     key: String,
     range: Option<String>,
     points: Option<usize>,
+    /// 逗号分隔的列名，只返回这些列
+    fields: Option<String>,
 }
 
 async fn series(State(app): State<App>, Query(q): Query<SeriesQ>) -> Response {
@@ -144,7 +152,8 @@ async fn series(State(app): State<App>, Query(q): Query<SeriesQ>) -> Response {
     let rows = app.store.read().unwrap().series.get(&q.key)
         .map(|s| s.query(from, t, pts, schema(&q.key).aggs))
         .unwrap_or_default();
-    Json(SeriesResponse { key: &q.key, from, to: t, data: Columns { key: &q.key, rows: &rows } }).into_response()
+    let fields = q.fields.as_deref().filter(|f| !f.is_empty());
+    Json(SeriesResponse { key: &q.key, from, to: t, data: Columns { key: &q.key, rows: &rows, fields } }).into_response()
 }
 
 #[derive(Deserialize)]
@@ -156,7 +165,7 @@ struct EventsQ {
     range: Option<String>,
 }
 
-async fn events(State(app): State<App>, Query(q): Query<EventsQ>) -> Json<Value> {
+async fn events(State(app): State<App>, Query(q): Query<EventsQ>) -> Response {
     let from = now() - range_secs(q.range.as_deref().or(Some("7d")));
     let kinds: Option<Vec<&str>> = q.kind.as_deref().filter(|k| !k.is_empty()).map(|k| k.split(',').collect());
     let st = app.store.read().unwrap();
@@ -173,13 +182,34 @@ async fn events(State(app): State<App>, Query(q): Query<EventsQ>) -> Json<Value>
         .collect();
     let limit = q.limit.unwrap_or(500).min(5000);
     let total = list.len();
-    let out: Vec<Value> = list.into_iter().take(limit).map(|e| event_json(e, &st)).collect();
-    Json(json!({ "events": out, "total": total, "counts": counts }))
+    let out: Vec<EventView> = list.into_iter().take(limit).map(|e| event_json(e, &st)).collect();
+    #[derive(Serialize)]
+    struct EventsResponse<'a> {
+        events: Vec<EventView<'a>>,
+        total: usize,
+        counts: HashMap<&'a str, usize>,
+    }
+    // 事件页每 30 秒取最多 3000 条：直接序列化借用的字段，不先搭一棵 JSON 值树
+    match serde_json::to_vec(&EventsResponse { events: out, total, counts }) {
+        Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
-fn event_json(e: &Event, st: &Store) -> Value {
-    let name = e.mac.as_ref().and_then(|m| st.resolve(m).name);
-    json!({ "t": e.t, "kind": e.kind, "band": e.band, "mac": e.mac, "name": name, "msg": e.msg })
+/// 页面上的一条事件，字段与原来的 JSON 相同，全部借用。
+#[derive(Serialize)]
+struct EventView<'a> {
+    t: i64,
+    kind: &'a str,
+    band: Option<u8>,
+    mac: Option<&'a str>,
+    name: Option<&'a str>,
+    msg: &'a str,
+}
+
+fn event_json<'a>(e: &'a Event, st: &'a Store) -> EventView<'a> {
+    let mac = e.mac.as_deref();
+    EventView { t: e.t, kind: &e.kind, band: e.band, mac, name: mac.and_then(|m| st.name(m)), msg: &e.msg }
 }
 
 fn median(mut v: Vec<f32>) -> Option<f32> {
@@ -217,8 +247,7 @@ struct Finding {
 }
 
 fn display_name(st: &Store, mac: &str) -> String {
-    let r = st.resolve(mac);
-    r.name.or(r.ip).unwrap_or_else(|| mac.to_string())
+    st.name(mac).or_else(|| st.ip(mac)).unwrap_or(mac).to_string()
 }
 
 /// 雷达事件及其持续时间：雷达 → 下一次 PreCAC 完成（恢复原信道）视为恢复。
@@ -356,7 +385,7 @@ async fn overview(State(app): State<App>) -> Json<Value> {
     let spans = radar_spans(&st, t - 7 * 86400);
     let (f, score) = findings(&st, &live, t, &assoc, &spans);
     let important = ["radar", "dfs", "radio_restart", "width", "chan", "ap_reboot", "collector", "thermal", "roam", "gap", "control"];
-    let ev: Vec<Value> = st
+    let ev: Vec<EventView> = st
         .events
         .iter()
         .rev()
@@ -411,6 +440,8 @@ async fn clients(State(app): State<App>) -> Json<Value> {
             let key = format!("c:{}", c.st.mac);
             let spark: Vec<f32> = recent(&st, &key, 0, 3600, t);
             let step = (spark.len() / 40).max(1);
+            let spark_out: Vec<i32> = spark.iter().step_by(step).map(|x| x.round() as i32).collect();
+            let rssi_med = median(spark);
             json!({
                 "mac": c.st.mac,
                 "name": n.name,
@@ -423,7 +454,7 @@ async fn clients(State(app): State<App>) -> Json<Value> {
                 "rssi": c.st.rssi,
                 "rssi_min": c.st.rssi_min,
                 "rssi_max": c.st.rssi_max,
-                "rssi_med": median(spark.clone()),
+                "rssi_med": rssi_med,
                 "snr": c.snr,
                 "tx_rate": c.st.tx_rate,
                 "rx_rate": c.st.rx_rate,
@@ -437,7 +468,7 @@ async fn clients(State(app): State<App>) -> Json<Value> {
                 "first_seen": c.first_seen,
                 "last_seen": c.last_seen,
                 "assoc24": ac.get(c.st.mac.as_str()).copied().unwrap_or(0),
-                "spark": spark.iter().step_by(step).map(|x| x.round() as i32).collect::<Vec<_>>(),
+                "spark": spark_out,
             })
         })
         .collect();
@@ -498,7 +529,7 @@ async fn client(State(app): State<App>, Query(q): Query<ClientQ>) -> Response {
     let live = app.live.read().unwrap();
     let key = format!("c:{mac}");
     let rows = st.series.get(&key).map(|s| s.query(from, t, 720, schema(&key).aggs)).unwrap_or_default();
-    let ev: Vec<Value> = st
+    let ev: Vec<EventView> = st
         .events
         .iter()
         .rev()
@@ -519,7 +550,7 @@ async fn client(State(app): State<App>, Query(q): Query<ClientQ>) -> Response {
         live: Option<&'a crate::collector::ClientNow>,
         nf: Option<i32>,
         series: Columns<'a>,
-        events: Vec<Value>,
+        events: Vec<EventView<'a>>,
     }
     let current = live.clients.get(&mac);
     Json(ClientResponse {
@@ -532,7 +563,7 @@ async fn client(State(app): State<App>, Query(q): Query<ClientQ>) -> Response {
         random_mac: is_random(&mac),
         live: current,
         nf: current.and_then(|c| live.radios[c.st.band as usize].nf),
-        series: Columns { key: &key, rows: &rows },
+        series: Columns { key: &key, rows: &rows, fields: None },
         events: ev,
     }).into_response()
 }
@@ -613,6 +644,18 @@ mod tests {
     }
 
     #[test]
+    fn event_view_matches_old_json() {
+        let mut st = Store::new(None);
+        st.set_dhcp("02:00:00:00:00:01", crate::store::Name { name: "tv".into(), ip: String::new() });
+        for (mac, band) in [(Some("02:00:00:00:00:01"), Some(1)), (Some("02:00:00:00:00:02"), None), (None, None)] {
+            let e = Event { t: 5, kind: "online".into(), band, mac: mac.map(String::from), msg: "上线".into(), kts: Some(1.0) };
+            let name = e.mac.as_ref().and_then(|m| st.resolve(m).name);
+            let old = json!({ "t": e.t, "kind": e.kind, "band": e.band, "mac": e.mac, "name": name, "msg": e.msg });
+            assert_eq!(serde_json::to_value(event_json(&e, &st)).unwrap(), old);
+        }
+    }
+
+    #[test]
     fn random_mac_bit() {
         assert!(is_random("7e:00:00:00:00:01"));
         assert!(!is_random("04:cf:8c:00:00:01"));
@@ -623,11 +666,13 @@ mod tests {
 
     #[test]
     fn chart_numbers_are_short_and_keep_nulls() {
-        let rows = [(100, vec![1.44, f32::NAN, -2.345]), (200, vec![f32::INFINITY, 7.0])];
-        let json = serde_json::to_string(&Columns { key: "ap", rows: &rows }).unwrap();
+        let rows = View { t: vec![100, 200], v: vec![1.44, f32::NAN, -2.345, f32::INFINITY, 7.0, f32::NAN], w: 3 };
+        let json = serde_json::to_string(&Columns { key: "ap", rows: &rows, fields: None }).unwrap();
         assert!(json.contains("[1.44,null]"), "{json}");
         let v: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v, json!({"t": [100, 200], "v": {"cpu": [1.44, null], "mem_pct": [null, 7.0], "load": [-2.35, null]}}));
+        let only = serde_json::to_value(Columns { key: "ap", rows: &rows, fields: Some("load,cpu,nope") }).unwrap();
+        assert_eq!(only, json!({"t": [100, 200], "v": {"cpu": [1.44, null], "load": [-2.35, null]}}));
     }
 }
 
@@ -851,3 +896,4 @@ async fn ctl_cancel(State(app): State<App>, h: HeaderMap, Json(q): Json<CancelQ>
         Err(e) => deny(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
     }
 }
+

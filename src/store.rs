@@ -95,33 +95,78 @@ fn combine(mode: Agg, acc: f64, n: u32, x: f64) -> f64 {
     }
 }
 
+/// 查询结果：时刻与数值各一块连续存放（每行 w 列），不再每行一次小分配。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct View {
+    pub t: Vec<i64>,
+    pub v: Vec<f32>,
+    pub w: usize,
+}
+
+impl View {
+    fn with_capacity(rows: usize, w: usize) -> Self {
+        View { t: Vec::with_capacity(rows), v: Vec::with_capacity(rows * w), w }
+    }
+    pub fn len(&self) -> usize {
+        self.t.len()
+    }
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.t.is_empty()
+    }
+    /// 第 i 行
+    pub fn row(&self, i: usize) -> &[f32] {
+        &self.v[i * self.w..(i + 1) * self.w]
+    }
+    /// 追加一行，列数按 w 截断或补 NaN（与 Rows::push_back 相同）。
+    fn push(&mut self, t: i64, v: impl IntoIterator<Item = f32>) {
+        self.t.push(t);
+        let before = self.v.len();
+        self.v.extend(v.into_iter().take(self.w));
+        self.v.resize(before + self.w, f32::NAN);
+    }
+    #[cfg(test)]
+    pub fn from_rows(rows: &[(i64, Vec<f32>)]) -> Self {
+        let w = rows.first().map_or(0, |r| r.1.len());
+        let mut out = View::with_capacity(rows.len(), w);
+        for (t, v) in rows {
+            out.push(*t, v.iter().copied());
+        }
+        out
+    }
+}
+
 /// 按固定宽度的时间桶合并样本。Mean 用逐个均值递推，NaN 视为缺失。
-pub fn bucketize(rows: &[(i64, Vec<f32>)], step: i64, aggs: &[Agg]) -> Vec<(i64, Vec<f32>)> {
-    let mut out: Vec<(i64, Vec<f32>)> = Vec::new();
-    let mut cur: Option<(i64, Vec<f64>, Vec<u32>)> = None;
-    for (t, v) in rows {
+pub fn bucketize(rows: &View, step: i64, aggs: &[Agg]) -> View {
+    let w = rows.w;
+    let mut out = View::with_capacity(rows.len().min(64), w);
+    let mut acc: Vec<f64> = vec![0.0; w];
+    let mut n: Vec<u32> = vec![0; w];
+    let mut cur: Option<i64> = None;
+    for i in 0..rows.len() {
+        let (t, v) = (rows.t[i], rows.row(i));
         let b = t - t.rem_euclid(step);
-        match &mut cur {
-            Some((cb, acc, n)) if *cb == b => {
-                for i in 0..acc.len().min(v.len()) {
-                    let x = v[i] as f64;
-                    acc[i] = combine(aggs[i], acc[i], n[i], x);
-                    if !x.is_nan() {
-                        n[i] += 1;
-                    }
+        if cur == Some(b) {
+            for j in 0..w {
+                let x = v[j] as f64;
+                acc[j] = combine(aggs[j], acc[j], n[j], x);
+                if !x.is_nan() {
+                    n[j] += 1;
                 }
             }
-            _ => {
-                if let Some((cb, acc, _)) = cur.take() {
-                    out.push((cb, acc.iter().map(|x| *x as f32).collect()));
-                }
-                let n = v.iter().map(|x| u32::from(!x.is_nan())).collect();
-                cur = Some((b, v.iter().map(|x| *x as f64).collect(), n));
+        } else {
+            if let Some(cb) = cur {
+                out.push(cb, acc.iter().map(|x| *x as f32));
             }
+            for j in 0..w {
+                acc[j] = v[j] as f64;
+                n[j] = u32::from(!v[j].is_nan());
+            }
+            cur = Some(b);
         }
     }
-    if let Some((cb, acc, _)) = cur {
-        out.push((cb, acc.iter().map(|x| *x as f32).collect()));
+    if let Some(cb) = cur {
+        out.push(cb, acc.iter().map(|x| *x as f32));
     }
     out
 }
@@ -136,6 +181,9 @@ pub struct Rows {
     v: VecDeque<f32>,
     /// 列数：首行定下。同一序列各行列数相同（采集端按 schema 生成，读盘时 dec 补齐）。
     w: usize,
+    /// 相邻两行时刻倒序的处数。正常按时刻追加为 0，查询可二分；本机时钟回拨后大于 0，
+    /// 查询退回逐行过滤，直到倒序的行过期移出。每次增删只多一次比较。
+    inversions: usize,
 }
 
 fn reserve_step<T>(d: &mut VecDeque<T>, n: usize) {
@@ -156,6 +204,9 @@ impl Rows {
         if self.t.is_empty() {
             self.w = v.len();
             self.v.clear();
+            self.inversions = 0;
+        } else if self.t.back().is_some_and(|&b| t < b) {
+            self.inversions += 1;
         }
         reserve_step(&mut self.t, 1);
         reserve_step(&mut self.v, self.w);
@@ -165,12 +216,23 @@ impl Rows {
         self.v.extend(std::iter::repeat_n(f32::NAN, self.w - n));
     }
     fn pop_front(&mut self) {
+        if self.t.len() >= 2 && self.t[1] < self.t[0] {
+            self.inversions -= 1;
+        }
         if self.t.pop_front().is_some() {
             self.v.drain(..self.w);
         }
     }
     pub fn t(&self, i: usize) -> i64 {
         self.t[i]
+    }
+    /// [from, to] 内的行号范围。有序时二分；有倒序时给全部行并要求调用方逐行判断（第三项为 true）。
+    fn span(&self, from: i64, to: i64) -> (usize, usize, bool) {
+        if self.inversions == 0 {
+            (self.t.partition_point(|&x| x < from), self.t.partition_point(|&x| x <= to), false)
+        } else {
+            (0, self.t.len(), true)
+        }
     }
     pub fn front_t(&self) -> Option<i64> {
         self.t.front().copied()
@@ -281,28 +343,30 @@ impl Series {
         spilled
     }
 
-    /// 最近 secs 秒的原始样本某一列（健康规则、小图用）。
+    /// 最近 secs 秒的原始样本某一列（健康规则、小图用）。各档按时刻追加，二分找起点，不从头扫。
     pub fn recent(&self, field: usize, secs: i64, now: i64) -> Vec<f32> {
         let r = &self.rows[0];
-        (0..r.len()).filter(|&i| r.t(i) >= now - secs).filter_map(|i| r.get(i, field)).collect()
+        let (lo, hi, check) = r.span(now - secs, i64::MAX);
+        (lo..hi).filter(|&i| !check || r.t(i) >= now - secs).filter_map(|i| r.get(i, field)).collect()
     }
 
     /// 取 [from, to] 的数据：按跨度选档，必要时再降采样到不超过 max_points 个点。
-    pub fn query(&self, from: i64, to: i64, max_points: usize, aggs: &[Agg]) -> Vec<(i64, Vec<f32>)> {
+    pub fn query(&self, from: i64, to: i64, max_points: usize, aggs: &[Agg]) -> View {
         let ti = tier_for(to - from);
         let r = &self.rows[ti];
-        let mut rows: Vec<(i64, Vec<f32>)> = (0..r.len())
-            .filter(|&i| {
-                let t = r.t(i);
-                t >= from && t <= to
-            })
-            .map(|i| r.row(i))
-            .collect();
-        if ti > 0 {
-            // 当前未满的桶也算进去，图的右端才不会缺一段
-            if let Some(o) = self.open[ti].as_ref().filter(|o| o.b >= from && o.b <= to) {
-                rows.push((o.b, o.value()));
+        let (lo, hi, check) = r.span(from, to);
+        // 当前未满的桶也算进去，图的右端才不会缺一段
+        let open = self.open[ti].as_ref().filter(|o| ti > 0 && o.b >= from && o.b <= to);
+        let w = if !r.is_empty() { r.w } else { open.map_or(0, |o| o.acc.len()) };
+        let mut rows = View::with_capacity(hi - lo + usize::from(open.is_some()), w);
+        for i in lo..hi {
+            let t = r.t(i);
+            if !check || (t >= from && t <= to) {
+                rows.push(t, r.row_iter(i));
             }
+        }
+        if let Some(o) = open {
+            rows.push(o.b, o.acc.iter().map(|x| *x as f32));
         }
         if rows.len() > max_points && max_points > 0 {
             let step = ((to - from) / max_points as i64).max(1);
@@ -661,9 +725,16 @@ impl Store {
     }
 
     pub fn touch_seen(&mut self, mac: &str, band: u8, t: i64) {
-        let e = self.seen.entry(mac.to_string()).or_insert(Seen { first: t, last: t, band });
-        e.last = e.last.max(t);
-        e.band = band;
+        // 每台在线终端每轮一次：已登记的不再为键分配
+        match self.seen.get_mut(mac) {
+            Some(e) => {
+                e.last = e.last.max(t);
+                e.band = band;
+            }
+            None => {
+                self.seen.insert(mac.to_string(), Seen { first: t, last: t, band });
+            }
+        }
         self.names_dirty = true;
     }
 
@@ -735,6 +806,16 @@ impl Store {
         }
         self.aliases = aliases;
         Ok(())
+    }
+
+    /// 只要显示名时用：与 resolve(mac).name 相同，但借用、不复制。
+    pub fn name(&self, mac: &str) -> Option<&str> {
+        self.aliases.get(mac).map(String::as_str).or_else(|| self.dhcp.get(mac).map(|n| n.name.as_str()).filter(|n| !n.is_empty()))
+    }
+
+    /// 与 resolve(mac).ip 相同，借用。
+    pub fn ip(&self, mac: &str) -> Option<&str> {
+        self.dhcp.get(mac).map(|n| n.ip.as_str()).filter(|x| !x.is_empty()).or_else(|| self.arp.get(mac).map(String::as_str))
     }
 
     pub fn resolve(&self, mac: &str) -> Resolved {
@@ -1081,10 +1162,10 @@ mod tests {
     #[test]
     fn bucket_modes_and_tier_choice() {
         let rows = vec![(0, vec![1.0, 5.0, f32::NAN]), (10, vec![3.0, 2.0, 4.0]), (300, vec![9.0, 9.0, 9.0])];
-        let b = bucketize(&rows, 300, &[Mean, Min, Sum]);
+        let b = bucketize(&View::from_rows(&rows), 300, &[Mean, Min, Sum]);
         assert_eq!(b.len(), 2);
-        assert_eq!(b[0].1, vec![2.0, 2.0, 4.0]);
-        assert_eq!(b[1].0, 300);
+        assert_eq!(b.row(0), [2.0, 2.0, 4.0]);
+        assert_eq!(b.t[1], 300);
         assert_eq!([tier_for(3600), tier_for(6 * 3600), tier_for(86400), tier_for(7 * 86400), tier_for(30 * 86400)], [0, 0, 1, 2, 3]);
     }
 
@@ -1119,7 +1200,7 @@ mod tests {
         }
     }
 
-    fn views(s: &Store) -> Vec<Vec<(i64, Vec<f32>)>> {
+    fn views(s: &Store) -> Vec<View> {
         [3600, 6 * 3600, 86400, 7 * 86400, 30 * 86400].iter().map(|r| s.series["ap"].query(NOW - r, NOW, 100_000, AP.aggs)).collect()
     }
 
@@ -1204,6 +1285,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 本机时钟回拨后行不再有序：查询退回逐行过滤，结果与原来的全量过滤相同；倒序的行移出后恢复二分。
+    #[test]
+    fn clock_step_back_falls_back_to_filter() {
+        let mut s = Series::default();
+        let aggs = AP.aggs;
+        for t in [1000, 1030, 1060, 1090] {
+            s.push(t, &[t as f32, 0.0, 0.0], 1100, aggs, [true; 4]);
+        }
+        // 回拨 70 秒后继续采
+        for t in [1020, 1050, 1080] {
+            s.push(t, &[t as f32, 0.0, 0.0], 1100, aggs, [true; 4]);
+        }
+        assert_eq!(s.rows[0].inversions, 1);
+        let q = s.query(1040, 1070, 1000, aggs);
+        assert_eq!(q.t, [1060, 1050]);
+        assert_eq!(s.recent(0, 45, 1090), [1060.0, 1090.0, 1050.0, 1080.0]);
+        // 回拨前后的行过期移出后又是有序的
+        s.push(1110, &[1110.0, 0.0, 0.0], 1110, aggs, [true; 4]);
+        s.prune(1100 + TIERS[0].keep);
+        assert_eq!((s.rows[0].inversions, s.rows[0].len(), s.rows[0].front_t()), (0, 1, Some(1110)));
+        let mut r = Rows::default();
+        for t in [5, 3, 4, 1, 2] {
+            r.push_back(t, &[0.0]);
+        }
+        assert_eq!(r.inversions, 2);
+        for left in [1, 1, 0, 0] {
+            r.pop_front();
+            assert_eq!(r.inversions, left);
+        }
+    }
+
     #[test]
     fn rows_storage_roundtrip_and_width() {
         let mut r = Rows::default();
@@ -1238,8 +1350,8 @@ mod tests {
             t += 30;
         }
         let q = s.series["radio1"].query(NOW - 7 * 86400, NOW, 1000, RADIO.aggs);
-        let max_mean = q.iter().map(|r| r.1[0]).fold(0.0f32, f32::max);
-        let max_max = q.iter().map(|r| r.1[14]).fold(0.0f32, f32::max);
+        let max_mean = (0..q.len()).map(|i| q.row(i)[0]).fold(0.0f32, f32::max);
+        let max_max = (0..q.len()).map(|i| q.row(i)[14]).fold(0.0f32, f32::max);
         assert!(max_mean < 20.0 && max_max == 95.0, "{max_mean} {max_max}");
     }
 
@@ -1327,6 +1439,13 @@ mod tests {
         assert_eq!(s2.resolve(m).name.as_deref(), Some("客厅电视"));
         s2.set_alias(m, Some("  ".into())).unwrap();
         assert_eq!(s2.resolve(m).name_src, "");
+        // 借用版与 resolve 一致
+        for st in [&s, &s2] {
+            for mac in [m, "02:00:00:00:00:09"] {
+                let r = st.resolve(mac);
+                assert_eq!((st.name(mac), st.ip(mac)), (r.name.as_deref(), r.ip.as_deref()));
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

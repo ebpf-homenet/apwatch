@@ -58,7 +58,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 | `GET /api/devices` | 设备名册：连过 AP 的全部设备与只登记了备注的设备 |
 | `GET /api/client?mac=&range=` | 单个终端的信号 / 速率序列和事件 |
 | `GET /api/sta?mac=` | 按需读取单个终端的 MCS / OFDMA 分布（在 AP 上执行一次 `apstats -s`，10 秒内复用） |
-| `GET /api/series?key=&range=&points=` | 时间序列：`radio0` `radio1` `vap0` `vap1` `ap` `c:<mac>` |
+| `GET /api/series?key=&range=&points=&fields=` | 时间序列：`radio0` `radio1` `vap0` `vap1` `ap` `c:<mac>`；`fields` 是逗号分隔的列名，只返回这些列（不给返回全部） |
 | `GET /api/events?kind=&mac=&band=&range=&limit=` | 事件 |
 | `GET /api/collector` | 采集连接状态、各命令耗时与回传字节、白名单、存储规模 |
 | `GET /api/session` · `POST /api/login` · `POST /api/logout` | 登录状态 / 用 AP 管理员密码登录 / 退出 |

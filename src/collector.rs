@@ -2,12 +2,13 @@
 //!
 //! | 周期 | 命令 |
 //! |---|---|
-//! | fast_secs（30 秒） | 系统状态、信道、客户端列表 ×2、射频计数 ×2 |
+//! | fast_secs（30 秒） | 射频计数 ×2 + 系统状态（一次往返）、客户端列表 ×2（一次往返）；启动或重连后首轮另取一次信道 |
 //! | dmesg_secs（60 秒） | dmesg 末 40 行 |
-//! | slow_secs（5 分钟） | VAP 统计 ×2、温度 ×2、SSID/模式；DHCP 租约里的主机名、本机 ARP 表里的 IP |
+//! | slow_secs（5 分钟） | 信道/频宽、VAP 统计 ×2、温度 ×2、SSID/模式；DHCP 租约里的主机名、本机 ARP 表里的 IP |
 //! | 按需 | 单客户端 MCS 分布（10 秒缓存） |
 
 use crate::cmds;
+use anyhow::Context as _;
 use crate::settings::Settings;
 use crate::parse::{self, Iface, KEvent, RadioRaw, Station, StaDetail, Sys, VapRaw};
 use crate::store::{now, Event, Store};
@@ -99,6 +100,11 @@ struct Labels {
     dmesg: String,
     slow: String,
 }
+
+/// 各频段命令与序列的键，固定字符串，每轮不再 format。
+const RADIO_KEY: [&str; 2] = ["radio0", "radio1"];
+const VAP_KEY: [&str; 2] = ["vap0", "vap1"];
+const THERM_KEY: [&str; 2] = ["therm0", "therm1"];
 
 fn secs_label(s: u64) -> String {
     if s.is_multiple_of(60) { format!("{} 分钟", s / 60) } else { format!("{s} 秒") }
@@ -249,8 +255,14 @@ fn ev(kind: &str, band: Option<u8>, mac: Option<String>, msg: String) -> Event {
 async fn exec(sess: &mut Session, live: &Shared<Live>, key: &str, cmd: &str, every: &str, secs: u64) -> anyhow::Result<String> {
     let r = sess.run(cmd, secs).await;
     let mut l = live.write().unwrap();
-    let st = l.cmds.entry(key.to_string()).or_insert_with(|| CmdStat { cmd: cmd.to_string(), ..Default::default() });
-    st.every = every.to_string();
+    // 每条命令每轮都走这里：已有条目时不再为键和周期文字分配
+    if !l.cmds.contains_key(key) {
+        l.cmds.insert(key.to_string(), CmdStat { cmd: cmd.to_string(), ..Default::default() });
+    }
+    let st = l.cmds.get_mut(key).unwrap();
+    if st.every != every {
+        st.every = every.to_string();
+    }
     match &r {
         Ok(o) => {
             let ms = o.elapsed.as_secs_f64() * 1000.0;
@@ -282,17 +294,26 @@ async fn session_loop(
     let due = |last: Option<Instant>, every: u64| last.is_none_or(|t| t.elapsed() + Duration::from_secs(2) >= Duration::from_secs(every));
     let (mut last_slow, mut last_dmesg): (Option<Instant>, Option<Instant>) = (None, None);
     let mut need_full_dmesg = true;
+    // 会话首轮：断线、暂停期间信道可能变了，快速一轮写点前先取一次信道
+    let mut first = true;
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                match fast(sess, store, live, prev, &lab).await {
-                    Ok(rebooted) => need_full_dmesg |= rebooted,
+                let iw_fetched = std::mem::take(&mut first);
+                match fast(sess, store, live, prev, &lab, iw_fetched).await {
+                    Ok(rebooted) => {
+                        need_full_dmesg |= rebooted;
+                        // AP 重启后信道、VAP 计数都可能变了，慢速一档本轮就取，不等满周期
+                        if rebooted {
+                            last_slow = None;
+                        }
+                    }
                     Err(e) => return Exit::Err(e),
                 }
                 *backoff = 60;
                 if due(last_slow, cfg.slow_secs) {
                     last_slow = Some(Instant::now());
-                    if let Err(e) = slow(sess, store, live, prev, &lab).await { return Exit::Err(e); }
+                    if let Err(e) = slow(sess, store, live, prev, &lab, !iw_fetched).await { return Exit::Err(e); }
                     names(cfg, store);
                 }
                 if due(last_dmesg, cfg.dmesg_secs) || need_full_dmesg {
@@ -351,27 +372,30 @@ impl Drop for Sample<'_> {
 }
 
 #[allow(clippy::needless_range_loop)]
-async fn fast(sess: &mut Session, store: &Shared<Store>, live: &Shared<Live>, prev: &mut Prev, lab: &Labels) -> anyhow::Result<bool> {
+async fn fast(sess: &mut Session, store: &Shared<Store>, live: &Shared<Live>, prev: &mut Prev, lab: &Labels, need_iw: bool) -> anyhow::Result<bool> {
     let t = now();
     let _sample = Sample::start(store, t);
-    let sys_text = exec(sess, live, "sys", cmds::SYS, &lab.fast, 15).await?;
+    let text = exec(sess, live, "radio_sys", cmds::RADIO_SYS, &lab.fast, 30).await?;
+    // 三段同一次往返到齐，两个射频与系统状态共用这一时刻。系统状态是最后一段，这个时刻离读
+    // /proc/net/dev 最近；射频段早一点，相邻两轮 AP 侧耗时有差别时 PHY 错误每秒数略有偏差。
     let sys_at = Instant::now();
-    let iw_text = exec(sess, live, "iw", cmds::IW, &lab.fast, 15).await?;
+    let [r0, r1, sys_text] = cmds::split::<3>(&text).context("射频与系统状态输出缺少分段标记")?;
+    let radios: [Option<RadioRaw>; 2] = [parse::radio(r0), parse::radio(r1)];
+    let radio_at: [Option<Instant>; 2] = [Some(sys_at); 2];
+    let wlan = exec(sess, live, "wlan", cmds::WLAN, &lab.fast, 30).await?;
+    // 缺标记时不能当作“没有终端”，否则会把所有人报成离线
+    let parts = cmds::split::<2>(&wlan).context("终端列表输出缺少分段标记")?;
     let mut stas: Vec<Station> = Vec::new();
-    for b in 0..2 {
-        let text = exec(sess, live, &format!("wlan{b}"), cmds::WLAN[b], &lab.fast, 20).await?;
-        stas.extend(parse::stations(&text, b as u8));
+    for (b, part) in parts.into_iter().enumerate() {
+        stas.extend(parse::stations(part, b as u8));
     }
-    let mut radios: [Option<RadioRaw>; 2] = [None, None];
-    let mut radio_at: [Option<Instant>; 2] = [None, None];
-    for b in 0..2 {
-        let text = exec(sess, live, &format!("radio{b}"), cmds::RADIO[b], &lab.fast, 20).await?;
-        radios[b] = parse::radio(&text);
-        radio_at[b] = Some(Instant::now());
+    // 信道随慢速一轮；每个会话的首轮（启动、暂停恢复、断线重连）先取一次再写点，同一轮的慢速档复用
+    if need_iw {
+        let iw = exec(sess, live, "iw", cmds::IW, &lab.slow, 15).await?;
+        record_iface(store, live, prev, &iw);
     }
 
-    let sys = parse::sys(&sys_text);
-    let ifs = parse::iw(&iw_text);
+    let sys = parse::sys(sys_text);
     let mut st = store.write().unwrap();
     let mut l = live.write().unwrap();
     l.last_poll = Some(t);
@@ -427,25 +451,6 @@ async fn fast(sess: &mut Session, store: &Shared<Store>, live: &Shared<Live>, pr
         prev.sys_t = sys_at;
     }
 
-    // 信道/频宽变化
-    for b in 0..2 {
-        if let (Some(old), Some(new)) = (&prev.iface[b], &ifs[b]) {
-            if old.chan != new.chan || old.width != new.width {
-                let kind = if old.width != new.width { "width" } else { "chan" };
-                st.event(ev(
-                    kind,
-                    Some(b as u8),
-                    None,
-                    format!("信道 {}/{}MHz → {}/{}MHz", old.chan, old.width, new.chan, new.width),
-                ));
-            }
-        }
-        if ifs[b].is_some() {
-            prev.iface[b] = ifs[b].clone();
-            l.radios[b].iface = ifs[b].clone();
-        }
-    }
-
     // 客户端：上线、离线、换频段
     let now_seen: HashMap<String, u8> = stas.iter().map(|s| (s.mac.clone(), s.band)).collect();
     if let Some(old) = &prev.seen {
@@ -473,12 +478,16 @@ async fn fast(sess: &mut Session, store: &Shared<Store>, live: &Shared<Live>, pr
     }
     prev.seen = Some(now_seen);
     let mut counts = [0usize; 2];
+    let mut key = String::with_capacity(19);
     for s in stas {
         counts[s.band as usize] += 1;
         let nf = prev.radio[s.band as usize].map(|r| r.nf).or(radios[s.band as usize].map(|r| r.nf));
         let snr = nf.map(|n| s.rssi - n);
+        key.clear();
+        key.push_str("c:");
+        key.push_str(&s.mac);
         st.push(
-            &format!("c:{}", s.mac),
+            &key,
             t,
             &[s.rssi as f32, s.rssi_min as f32, s.tx_rate, s.rx_rate, s.idle as f32, s.band as f32],
             t,
@@ -528,9 +537,9 @@ async fn fast(sess: &mut Session, store: &Shared<Store>, live: &Shared<Live>, pr
         rn.tx = busy.map(|x| x.tx);
         rn.rx = busy.map(|x| x.rx);
         let other = busy.map(|x| (x.busy - x.tx - x.rx).max(0.0));
-        let ifc = &ifs[b];
+        let ifc = &prev.iface[b];
         st.push(
-            &format!("radio{b}"),
+            RADIO_KEY[b],
             t,
             &[
                 f(busy.map(|x| x.busy)),
@@ -567,14 +576,41 @@ fn radio_busy(previous: &RadioRaw, current: &RadioRaw, elapsed: Duration) -> Opt
     (elapsed.as_micros() < u32::MAX as u128).then(|| parse::busy(previous, current)).flatten()
 }
 
-async fn slow(sess: &mut Session, store: &Shared<Store>, live: &Shared<Live>, prev: &mut Prev, lab: &Labels) -> anyhow::Result<()> {
+/// 解析信道信息并记下变化。2026-12-05 起随慢速一轮（用户决定），变化事件最多晚一个慢速周期。
+fn record_iface(store: &Shared<Store>, live: &Shared<Live>, prev: &mut Prev, text: &str) {
+    let ifs = parse::iw(text);
+    let mut st = store.write().unwrap();
+    let mut l = live.write().unwrap();
+    for (b, new) in ifs.into_iter().enumerate() {
+        let Some(new) = new else { continue };
+        if let Some(old) = &prev.iface[b] {
+            if old.chan != new.chan || old.width != new.width {
+                let kind = if old.width != new.width { "width" } else { "chan" };
+                st.event(ev(
+                    kind,
+                    Some(b as u8),
+                    None,
+                    format!("信道 {}/{}MHz → {}/{}MHz", old.chan, old.width, new.chan, new.width),
+                ));
+            }
+        }
+        l.radios[b].iface = Some(new.clone());
+        prev.iface[b] = Some(new);
+    }
+}
+
+async fn slow(sess: &mut Session, store: &Shared<Store>, live: &Shared<Live>, prev: &mut Prev, lab: &Labels, need_iw: bool) -> anyhow::Result<()> {
     let t = now();
     let _sample = Sample::start(store, t);
+    if need_iw {
+        let iw = exec(sess, live, "iw", cmds::IW, &lab.slow, 15).await?;
+        record_iface(store, live, prev, &iw);
+    }
     let mut vaps = [None, None];
     let mut temps = [None, None];
     for b in 0..2 {
-        vaps[b] = parse::vap(&exec(sess, live, &format!("vap{b}"), cmds::VAP[b], &lab.slow, 20).await?);
-        temps[b] = parse::therm(&exec(sess, live, &format!("therm{b}"), cmds::THERM[b], &lab.slow, 20).await?);
+        vaps[b] = parse::vap(&exec(sess, live, VAP_KEY[b], cmds::VAP[b], &lab.slow, 20).await?);
+        temps[b] = parse::therm(&exec(sess, live, THERM_KEY[b], cmds::THERM[b], &lab.slow, 20).await?);
     }
     let ss = parse::ssid(&exec(sess, live, "ssid", cmds::SSID, &lab.slow, 15).await?);
     let mut st = store.write().unwrap();
@@ -618,7 +654,7 @@ async fn slow(sess: &mut Session, store: &Shared<Store>, live: &Shared<Live>, pr
                 row[9] = (v.retries - p.retries) as f32;
             }
         }
-        st.push(&format!("vap{b}"), t, &row, t);
+        st.push(VAP_KEY[b], t, &row, t);
         prev.vap[b] = Some(v);
     }
     Ok(())
@@ -713,6 +749,24 @@ mod tests {
         assert!(!record_kernel(&mut st, boot, boot, true, &full));
         let radar: Vec<_> = st.events.iter().filter(|e| e.kind == "radar").map(|e| e.kts).collect();
         assert_eq!(radar, [Some(11.0), Some(52.0)]);
+    }
+
+    /// 信道随慢速一轮：首次只记下，不报事件；频宽变了报 width，只换信道报 chan；读不到的接口保留旧值。
+    #[test]
+    fn iface_changes_become_events() {
+        let store: Shared<Store> = Arc::new(RwLock::new(Store::new(None)));
+        let live: Shared<Live> = Arc::new(RwLock::new(Live::default()));
+        let mut prev = Prev::new();
+        let iw = |c5: &str| format!("Interface ath0\n channel 1 (2412 MHz), width: 40 MHz, center1: 2422 MHz\nInterface ath1\n {c5}\n");
+        record_iface(&store, &live, &mut prev, &iw("channel 36 (5180 MHz), width: 160 MHz, center1: 5250 MHz"));
+        assert!(store.read().unwrap().events.is_empty());
+        assert_eq!(live.read().unwrap().radios[1].iface.as_ref().map(|i| (i.chan, i.width)), Some((36, 160)));
+        record_iface(&store, &live, &mut prev, &iw("channel 52 (5260 MHz), width: 80 MHz, center1: 5290 MHz"));
+        record_iface(&store, &live, &mut prev, &iw("channel 64 (5320 MHz), width: 80 MHz, center1: 5290 MHz"));
+        record_iface(&store, &live, &mut prev, "Interface ath0\n channel 1 (2412 MHz), width: 40 MHz, center1: 2422 MHz\n");
+        let ev: Vec<(String, Option<u8>)> = store.read().unwrap().events.iter().map(|e| (e.kind.clone(), e.band)).collect();
+        assert_eq!(ev, [("width".to_string(), Some(1)), ("chan".to_string(), Some(1))]);
+        assert_eq!(prev.iface[1].as_ref().map(|i| i.chan), Some(64));
     }
 
     #[test]

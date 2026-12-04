@@ -672,7 +672,7 @@ VIEWS.overview = root => {
   return {
     title: "概览",
     async refresh() {
-      const [o, r0, r1] = await Promise.all([api("/api/overview"), api(`/api/series?key=radio0&range=${range}`), api(`/api/series?key=radio1&range=${range}`)]);
+      const [o, r0, r1] = await Promise.all([api("/api/overview"), api(`/api/series?key=radio0&range=${range}&fields=busy,tx_mbps`), api(`/api/series?key=radio1&range=${range}&fields=busy,tx_mbps`)]);
       setConn(o);
       $("#ov-banner").innerHTML = o.paused_since ? `<div class="banner" style="border-left-color:var(--warn)"><span class="dot"></span><div><b>采集已暂停</b><div class="muted">${fmtFull(o.paused_since)} 起不再连接 AP、不执行任何采集命令，页面上是暂停前的数据，图表上暂停这段是空白。在<a href="#/settings">设置</a>页恢复。</div></div></div>`
         : o.connected ? "" : `<div class="banner"><span class="dot bad"></span><div><b>采集未连接 AP</b><div class="muted">${esc(o.last_error || "正在连接…")}。页面上是最后一次采到的数据；程序会自动重连（60 秒起退避，最长 10 分钟）。</div></div></div>`;
@@ -701,10 +701,11 @@ VIEWS.overview = root => {
         <dl class="kv"><dt>每轮命令耗时</dt><dd class="num">${fmtNum(totalMs / 1000, 1)} 秒 / 30 秒</dd><dt>AP CPU（含采集）</dt><dd class="num">${fmtNum(c.ap_cpu, 1)}%</dd><dt>连接次数</dt><dd class="num">${c.connects}</dd></dl>
         <div class="note">耗时大多是 AP 侧等待固件统计，不是 CPU 占用。</div>`;
       $("#ov-radios").innerHTML = o.radios.map((r, i) => radioCard(r, i, o)).join("");
-      chBusy.set({ title: "信道繁忙率", t: unionT(r0, r1), from: r0.from, to: r0.to,
-        series: alignSeries([[r0, "busy", "2.4G", "--s2"], [r1, "busy", "5G", "--s1"]]), yMin: 0, yMax: 100, unit: "%", height: 200 });
-      chThru.set({ title: "无线下行吞吐", t: unionT(r0, r1), from: r0.from, to: r0.to,
-        series: alignSeries([[r0, "tx_mbps", "2.4G", "--s2"], [r1, "tx_mbps", "5G", "--s1"]]), yMin: 0, tipFmt: fmtMbps, height: 200 });
+      const T = unionT(r0, r1);
+      chBusy.set({ title: "信道繁忙率", t: T, from: r0.from, to: r0.to,
+        series: alignSeries([[r0, "busy", "2.4G", "--s2"], [r1, "busy", "5G", "--s1"]], T), yMin: 0, yMax: 100, unit: "%", height: 200 });
+      chThru.set({ title: "无线下行吞吐", t: T, from: r0.from, to: r0.to,
+        series: alignSeries([[r0, "tx_mbps", "2.4G", "--s2"], [r1, "tx_mbps", "5G", "--s1"]], T), yMin: 0, tipFmt: fmtMbps, height: 200 });
       $("#ov-find").innerHTML = o.findings.length ? o.findings.map(f => `<div class="find"><span class="ic ${f.level}">${f.level === "info" ? "i" : "!"}</span><div><b>${f.mac ? `<a href="#/client/${esc(f.mac)}">${esc(f.title)}</a>` : esc(f.title)}</b><p>${esc(f.detail)}</p></div></div>`).join("")
         : `<div class="empty">信号、信道、重连、温度、重传都在正常范围</div>`;
       $("#ov-ev").innerHTML = o.events.length ? o.events.map(e => evRow(e, true)).join("") : `<div class="empty">暂无事件</div>`;
@@ -713,8 +714,8 @@ VIEWS.overview = root => {
 };
 // 两个序列的时间轴可能不同，合并到同一时间轴
 function unionT(...ds) { const s = new Set(); for (const d of ds) for (const t of d.data.t) s.add(t); return [...s].sort((a, b) => a - b); }
-function alignSeries(specs) {
-  const T = unionT(...specs.map(s => s[0]));
+// T 可由调用方传入已合并好的时间轴，避免同一组序列重复合并排序
+function alignSeries(specs, T = unionT(...specs.map(s => s[0]))) {
   return specs.map(([d, field, name, color, extra]) => {
     const m = new Map(d.data.t.map((t, i) => [t, d.data.v[field][i]]));
     return { name, color, values: T.map(t => m.has(t) ? m.get(t) : null), ...(extra || {}) };
@@ -926,7 +927,8 @@ VIEWS.radio = root => {
     title: "射频",
     async refresh() {
       const k = band;
-      const [r, v, v0, v1, o, ov] = await Promise.all([api(`/api/series?key=radio${k}&range=${range}`), api(`/api/series?key=vap${k}&range=${range}`), api(`/api/series?key=vap0&range=${range}`), api(`/api/series?key=vap1&range=${range}`), api("/api/collector"), api("/api/overview")]);
+      const [r, v, vo, o, ov] = await Promise.all([api(`/api/series?key=radio${k}&range=${range}&fields=busy,tx,rx,other,self,obss,nf,clients,tx_mbps,rx_mbps,phy_err_ps,width,busy_max`), api(`/api/series?key=vap${k}&range=${range}&fields=retry_pct,auth_att,auth_ok,tx_fail,temp`), api(`/api/series?key=vap${1 - k}&range=${range}&fields=temp`), api("/api/collector"), api("/api/overview")]);
+      const [v0, v1] = k ? [vo, v] : [v, vo];
       setConn(o);
       const t = r.data.t, x = r.data.v, base = { from: r.from, to: r.to };
       cBusy.set({ ...base, t, stacked: true, series: [{ name: "发送", color: "--s1", values: x.tx }, { name: "接收", color: "--s2", values: x.rx }, { name: "其他", color: "--s3", values: x.other }], yMin: 0, unit: "%", height: 210 });
@@ -941,7 +943,7 @@ VIEWS.radio = root => {
       cNf.set({ ...base, t, series: [{ name: "底噪", color: "--s1", values: x.nf }], unit: "", tipFmt: v => v.toFixed(0) + " dBm", height: 200, minSpan: 4 });
       cPhy.set({ ...base, t, series: [{ name: "PHY 错误", color: "--s1", values: x.phy_err_ps }], yMin: 0, tipFmt: v => v.toFixed(1) + " 个/秒", height: 200, area: true });
       const T = unionT(v0, v1);
-      cTemp.set({ ...base, t: T, series: alignSeries([[v0, "temp", "2.4G", "--s2"], [v1, "temp", "5G", "--s1"]]), tipFmt: v => v.toFixed(0) + "°C", height: 200 });
+      cTemp.set({ ...base, t: T, series: alignSeries([[v0, "temp", "2.4G", "--s2"], [v1, "temp", "5G", "--s1"]], T), tipFmt: v => v.toFixed(0) + "°C", height: 200 });
       const ifc = ov.radios[k];
       $("#rb-sub").textContent = ifc?.iface ? `${ifc.ssid || ""} · 信道 ${ifc.iface.chan} · ${ifc.iface.width}MHz · 中心 ${ifc.iface.center}MHz · ${ifc.iface.txpower} dBm` : "";
     },
@@ -1098,9 +1100,9 @@ VIEWS.settings = root => {
       <div class="field"><label>管理员密码</label><input class="inp" name="password" type="password" autocomplete="new-password" placeholder="${s.password_set ? "已设置，留空不改" : "未设置"}"><span class="hint">telnet 登录与官方页面共用；只写不读</span></div>
       <div class="field"><label>goash 解锁串</label><input class="inp" name="unlock" type="password" autocomplete="off" placeholder="${s.unlock_set ? "已设置，留空不改" : "未设置"}"><span class="hint">只写不读</span></div>
       <div class="form-sec">采集间隔</div>
-      ${num("fast_secs", "快速轮询", "秒", "终端、信道、射频计数")}
+      ${num("fast_secs", "快速轮询", "秒", "终端、射频计数")}
       ${num("dmesg_secs", "内核日志", "秒", "连接 / 雷达等事件")}
-      ${num("slow_secs", "慢速统计", "秒", "重传、温度、设备名")}
+      ${num("slow_secs", "慢速统计", "秒", "信道、重传、温度、设备名")}
       <div class="form-sec">数据与设备名</div>
       ${num("save_mins", "保存间隔", "分钟", "内存数据追加写盘")}
       <div class="field"><label>DHCP 租约文件</label><input class="inp" name="leases_path" value="${esc(s.leases_path)}" placeholder="留空不用"><span class="hint">设备广播的主机名从这里读；主路由上是 /tmp/dhcp.leases</span></div>
@@ -1128,14 +1130,14 @@ VIEWS.settings = root => {
     title: "设置",
     async refresh() {
       if (!setLoaded) await loadSettings();
-      const [c, ap, sv] = await Promise.all([api("/api/collector"), api(`/api/series?key=ap&range=${range}`), api("/api/settings")]);
+      const [c, ap, sv] = await Promise.all([api("/api/collector"), api(`/api/series?key=ap&range=${range}&fields=cpu,mem_pct`), api("/api/settings")]);
       const lbl = x => x % 60 === 0 ? `${x / 60} 分钟` : `${x} 秒`;
       setConn(c);
       $("#co-top").innerHTML = `
         <div class="card"><div class="card-h"><h3>连接</h3><div class="act">${c.paused_since ? '<button class="btn pri" id="co-resume">恢复采集</button>' : '<button class="btn" id="co-pause">暂停采集</button>'}</div></div><div class="row" style="margin-bottom:8px">${connPill(c)}${c.paused_since ? `<span class="muted">${fmtFull(c.paused_since)} 起</span>` : ""}</div><div id="co-pcf"></div>
           <dl class="kv"><dt>本次连接于</dt><dd class="num">${c.connected_since ? fmtClock(c.connected_since, true) : "—"}</dd><dt>最近采样</dt><dd class="num">${c.last_poll ? fmtAgo(c.last_poll) : "—"}</dd><dt>累计连接</dt><dd class="num">${c.connects} 次</dd><dt>程序启动</dt><dd class="num">${fmtClock(c.started, true)}</dd></dl>
           ${c.last_error ? `<div class="note" style="color:var(--bad-ink)">最近错误（${c.last_error_t ? fmtClock(c.last_error_t, true) : ""}）：${esc(c.last_error)}</div>` : ""}</div>
-        <div class="card"><div class="card-h"><h3>节奏</h3></div><dl class="kv"><dt>系统、信道、终端、射频计数</dt><dd>${lbl(sv.fast_secs)}</dd><dt>内核日志末 40 行</dt><dd>${lbl(sv.dmesg_secs)}</dd><dt>VAP 统计、温度、SSID、设备名</dt><dd>${lbl(sv.slow_secs)}</dd><dt>单终端 MCS</dt><dd>按需</dd><dt>设备 IP</dt><dd>DHCP 租约，静态 IP 取本机 ARP 表</dd></dl></div>
+        <div class="card"><div class="card-h"><h3>节奏</h3></div><dl class="kv"><dt>系统、终端、射频计数</dt><dd>${lbl(sv.fast_secs)}</dd><dt>内核日志末 40 行</dt><dd>${lbl(sv.dmesg_secs)}</dd><dt>信道、VAP 统计、温度、SSID、设备名</dt><dd>${lbl(sv.slow_secs)}</dd><dt>单终端 MCS</dt><dd>按需</dd><dt>设备 IP</dt><dd>DHCP 租约，静态 IP 取本机 ARP 表</dd></dl></div>
         <div class="card"><div class="card-h"><h3>存储</h3></div><dl class="kv"><dt>序列</dt><dd class="num">${c.store.series}</dd><dt>数据点（内存）</dt><dd class="num">${c.store.samples.toLocaleString()}</dd><dt>事件</dt><dd class="num">${c.store.events.toLocaleString()}</dd><dt>保留</dt><dd>原始 6 小时 · 2 分钟 24 小时 · 15 分钟 7 天 · 1 小时 30 天</dd><dt>写盘</dt><dd>每 ${sv.save_mins} 分钟追加（压缩）</dd></dl></div>`;
       const pcf = $("#co-pcf"), setPause = async paused => {
         pcf.innerHTML = '<div class="msg">执行中…</div>';
