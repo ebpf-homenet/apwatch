@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex, Notify};
 use tokio::task::JoinSet;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +64,8 @@ pub struct Ctl {
     /// 同一时刻只做一个官方接口操作（官方页面同时只允许一个管理员会话）
     lock: Arc<Mutex<()>>,
     plans: RwLock<Vec<Plan>>,
+    /// 计划有变动（含没保存成功），叫醒执行循环重新算下次该醒的时刻
+    plans_changed: Notify,
     cache: RwLock<Option<(Instant, CtlState)>>,
     plans_dirty: AtomicBool,
     next_id: AtomicU64,
@@ -84,6 +86,7 @@ impl Ctl {
         let next_id = plans.iter().map(|p| p.id.saturating_add(1)).max().unwrap_or(0).max((now() as u64) << 8);
         Arc::new(Ctl {
             settings, store, dir, lock: Arc::new(Mutex::new(())), plans: RwLock::new(plans),
+            plans_changed: Notify::new(),
             cache: RwLock::new(None), plans_dirty: AtomicBool::new(false),
             next_id: AtomicU64::new(next_id), jobs: std::sync::Mutex::new(Some(JoinSet::new())),
         })
@@ -97,6 +100,7 @@ impl Ctl {
     // 调用方持有操作锁，保证内存和磁盘里的计划按官方操作的执行顺序提交。
     fn save_plans(&self) -> Result<()> {
         self.plans_dirty.store(true, Ordering::Relaxed);
+        self.plans_changed.notify_one();
         if let Some(d) = &self.dir {
             let b = serde_json::to_vec_pretty(&*self.plans.read().unwrap())?;
             crate::store::atomic_write(d, "schedule.json", &b).context("保存恢复计划失败")?;
@@ -207,14 +211,9 @@ impl Ctl {
         Ok(changed)
     }
 
-    /// 到期计划的执行循环。失败的计划每分钟重试，最多 10 次。
+    /// 到期计划的执行循环，没有计划时一直睡着。失败的计划每分钟重试，最多 10 次。
     pub async fn scheduler(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
-            tokio::select! {
-                _ = stop.changed() => return,
-                _ = tick.tick() => {}
-            }
             if self.plans_dirty.load(Ordering::Relaxed) {
                 let _g = self.lock.lock().await;
                 if self.plans_dirty.load(Ordering::Relaxed) {
@@ -231,7 +230,26 @@ impl Ctl {
                 }
                 self.restore(id, &stop).await;
             }
+            let wait = self.next_look(now());
+            tokio::select! {
+                _ = stop.changed() => return,
+                _ = self.plans_changed.notified() => {}
+                _ = async {
+                    match wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
         }
+    }
+
+    /// 多久后要再看一次。有计划或没保存成功时最多隔一分钟：计划按钟点算，系统对时会让剩余时间变化。
+    fn next_look(&self, t: i64) -> Option<Duration> {
+        const MOST: i64 = 60;
+        let due = self.plans.read().unwrap().iter().map(|p| p.at - t).min();
+        let retry = self.plans_dirty.load(Ordering::Relaxed).then_some(MOST);
+        due.into_iter().chain(retry).min().map(|s| Duration::from_secs(s.clamp(0, MOST) as u64))
     }
 
     async fn restore(&self, id: u64, stop: &watch::Receiver<bool>) {
@@ -300,6 +318,49 @@ mod tests {
         assert!(j.contains("\"kind\":\"block\""));
         let p: Plan = serde_json::from_str(&j).unwrap();
         assert_eq!(p.op, Op::Block { mac: "02:00:00:00:00:01".into(), block: true });
+    }
+
+    fn plan(id: u64, at: i64) -> Plan {
+        Plan { id, at, op: Op::Radio { band: 1, enable: true }, desc: "计划".into(), tries: 0 }
+    }
+
+    fn unreachable_ap(dir: Option<PathBuf>) -> Arc<Ctl> {
+        let settings = Settings { ap_host: "127.0.0.1:1".into(), ..Default::default() };
+        Ctl::new(Arc::new(RwLock::new(settings)), Arc::new(RwLock::new(Store::new(None))), dir)
+    }
+
+    #[test]
+    fn looks_again_only_while_something_is_pending() {
+        let ctl = unreachable_ap(None);
+        assert_eq!(ctl.next_look(1000), None, "没有计划就不醒");
+        *ctl.plans.write().unwrap() = vec![plan(1, 1500), plan(2, 1020)];
+        assert_eq!(ctl.next_look(1000), Some(Duration::from_secs(20)), "按最早的一个");
+        assert_eq!(ctl.next_look(1020), Some(Duration::ZERO));
+        assert_eq!(ctl.next_look(2000), Some(Duration::ZERO), "过期的立即执行");
+        ctl.plans.write().unwrap().remove(1);
+        assert_eq!(ctl.next_look(1000), Some(Duration::from_secs(60)));
+        ctl.plans.write().unwrap().clear();
+        ctl.plans_dirty.store(true, Ordering::Relaxed);
+        assert_eq!(ctl.next_look(1000), Some(Duration::from_secs(60)), "没保存成功要重试");
+    }
+
+    #[tokio::test]
+    async fn a_new_plan_wakes_the_sleeping_scheduler_and_runs_on_time() {
+        let ctl = unreachable_ap(None);
+        let (stop, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(ctl.clone().scheduler(stop_rx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ctl.plans.write().unwrap().push(plan(1, now() + 1));
+        ctl.save_plans().unwrap();
+        // AP 连不上：到点执行一次失败，记事件并改到一分钟后
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while ctl.store.read().unwrap().events.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("到点没有执行");
+        assert_eq!(ctl.plans()[0].tries, 1);
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), task).await.expect("停止没有立即生效").unwrap();
     }
 
     #[tokio::test]
