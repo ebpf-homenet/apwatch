@@ -99,8 +99,12 @@ impl Ctl {
 
     // 调用方持有操作锁，保证内存和磁盘里的计划按官方操作的执行顺序提交。
     fn save_plans(&self) -> Result<()> {
-        self.plans_dirty.store(true, Ordering::Relaxed);
         self.plans_changed.notify_one();
+        self.write_plans()
+    }
+
+    fn write_plans(&self) -> Result<()> {
+        self.plans_dirty.store(true, Ordering::Relaxed);
         if let Some(d) = &self.dir {
             let b = serde_json::to_vec_pretty(&*self.plans.read().unwrap())?;
             crate::store::atomic_write(d, "schedule.json", &b).context("保存恢复计划失败")?;
@@ -215,12 +219,7 @@ impl Ctl {
     pub async fn scheduler(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         loop {
             if self.plans_dirty.load(Ordering::Relaxed) {
-                let _g = self.lock.lock().await;
-                if self.plans_dirty.load(Ordering::Relaxed) {
-                    if let Err(e) = self.save_plans() {
-                        tracing::warn!("{e:#}");
-                    }
-                }
+                self.retry_save().await;
             }
             let t = now();
             let due: Vec<u64> = self.plans.read().unwrap().iter().filter(|p| p.at <= t).map(|p| p.id).collect();
@@ -240,6 +239,16 @@ impl Ctl {
                         None => std::future::pending().await,
                     }
                 } => {}
+            }
+        }
+    }
+
+    /// 补存上次没写成的计划。不能用 `save_plans`：它会叫醒执行循环，写盘一直失败时就成了不停重试
+    async fn retry_save(&self) {
+        let _g = self.lock.lock().await;
+        if self.plans_dirty.load(Ordering::Relaxed) {
+            if let Err(e) = self.write_plans() {
+                tracing::warn!("{e:#}");
             }
         }
     }
@@ -342,6 +351,19 @@ mod tests {
         ctl.plans.write().unwrap().clear();
         ctl.plans_dirty.store(true, Ordering::Relaxed);
         assert_eq!(ctl.next_look(1000), Some(Duration::from_secs(60)), "没保存成功要重试");
+    }
+
+    #[tokio::test]
+    async fn retrying_a_failed_save_does_not_wake_itself() {
+        // 数据目录的位置上是个文件，怎么写都失败
+        let ctl = unreachable_ap(Some(PathBuf::from("Cargo.toml/data")));
+        let woken = |c: Arc<Ctl>| async move { tokio::time::timeout(Duration::from_millis(50), c.plans_changed.notified()).await.is_ok() };
+        assert!(ctl.save_plans().is_err());
+        assert!(woken(ctl.clone()).await, "计划有变动要叫醒执行循环");
+        ctl.retry_save().await;
+        assert!(ctl.plans_dirty.load(Ordering::Relaxed), "写不进去，下次还要再试");
+        assert!(!woken(ctl.clone()).await, "补存失败不能叫醒自己");
+        assert_eq!(ctl.next_look(1000), Some(Duration::from_secs(60)));
     }
 
     #[tokio::test]
